@@ -40,39 +40,28 @@ DB / 인프라 분석을 자동화하는 에이전트 서비스. 사용자가 �
 │   + 🧪 시나리오 라이브 모니터 탭                                        │
 │   각 탭이 mode/domain 을 정해서 NDJSON 으로 요청 stream                  │
 └─────────────────────────────────┬──────────────────────────────────────┘
-                                  │ HTTPS POST /invocations (Cognito JWT)
+                                  │ HTTPS POST /invocations (SigV4 / IAM)
                                   ▼
 ┌────────────────────────────────────────────────────────────────────────┐
 │ AWS Bedrock AgentCore Runtime                                          │
-│   리소스 1개:  dbaops_poc-IHXuy85IwY                                    │
 │   컨테이너 1개:  ECR dbaops-agent:latest                                │
 │   메모리 안:                                                           │
 │     · pipeline_graph  (LangGraph StateGraph, 4 노드)                   │
-│         └─ os_metric_agent   ← 도메인 에이전트 객체 1                   │
-│         └─ db_metric_agent   ← 도메인 에이전트 객체 2                   │
-│         └─ log_agent         ← 도메인 에이전트 객체 3                   │
+│         └─ os_metric_agent / db_metric_agent / log_agent               │
 │     · single_graph    (비교용 1-에이전트)                               │
+│                                                                        │
+│   같은 컨테이너 안에서 stdio 로 직접 구동하는 MCP 서버 10개:           │
+│     ┌──────────────┐ ┌──────────────┐ ┌──────────────┐               │
+│     │ PoC FastMCP(4)│ │ awslabs (3)  │ │ community (3)│               │
+│     │  rds-pi      │ │  cloudwatch  │ │  prometheus  │               │
+│     │  msk-metrics │ │  aws-doc     │ │  postgres    │               │
+│     │  s3-log-fetch│ │  aws-api     │ │  mysql       │               │
+│     │  aws-api     │ │              │ │              │               │
+│     └──────┬───────┘ └──────┬───────┘ └──────┬───────┘               │
+│            └────────── stdio (MCPClient 멀티플렉서) ──────────┘        │
 └─────────────────────────────────┬──────────────────────────────────────┘
-                                  │ MCP JSON-RPC (Cognito JWT)
+                                  │ (컨테이너 IAM 롤 + DB 자격증명)
                                   ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│ AWS Bedrock AgentCore Gateway                                          │
-│   리소스 1개:  dbaops-poc-tjefplfunu                                    │
-│   tools/list 페이지네이션으로 52개 도구 노출                            │
-└─────────────────────────────────┬──────────────────────────────────────┘
-                                  │
-                ┌─────────────────┼─────────────────┐
-                ▼                 ▼                 ▼
-       ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-       │ 우리 PoC (4) │  │ awslabs (3)  │  │ community (3)│
-       │  rds-pi      │  │  cloudwatch  │  │  prometheus  │
-       │  msk-metrics │  │  aws-doc     │  │  postgres    │
-       │  s3-log-fetch│  │  aws-api     │  │  mysql       │
-       │  aws-api     │  │              │  │              │
-       └──────┬───────┘  └──────┬───────┘  └──────┬───────┘
-              │                 │                 │
-              └─────────────────┼─────────────────┘
-                                ▼
               ┌─────────────────────────────────┐
               │ 분석 대상 인프라                  │
               │   Aurora PostgreSQL · RDS MySQL  │
@@ -80,6 +69,12 @@ DB / 인프라 분석을 자동화하는 에이전트 서비스. 사용자가 �
               │   S3 logs bucket                 │
               └─────────────────────────────────┘
 ```
+
+> **MCP 트랜스포트 변경**: 예전엔 AgentCore Gateway(Cognito JWT) 뒤의 10개 Lambda 가
+> MCP 서버였다. 이제는 **에이전트 컨테이너가 부팅 시 같은 10개 MCP 서버를 stdio 자식
+> 프로세스로 직접 spawn** 한다. Gateway / Cognito / MCP Lambda 가 모두 제거됐고, 도구
+> 호출은 `agent/.../tools/mcp_client.py` 의 stdio 멀티플렉서가 라우팅한다. 도구 이름
+> 규약(`<server>___<tool>`)은 그대로라 상위 그래프 코드는 변경되지 않았다.
 
 ---
 
@@ -332,15 +327,14 @@ UI 의 chart_type 분기는 `view_swarm.py:_render_one_chart` (라인 545-) 에 
 `agent/src/dbaops_agent/tools/mcp_auto.py` (160줄) 의 `build_mcp_tools()` 가:
 
 1. `MCPClient.list_tools()` 를 부른다.
-   - 내부적으로 Gateway 의 `tools/list` JSON-RPC 호출
-   - cursor 페이지네이션으로 다 모음 (`mcp_client.py:list_tools`)
+   - 내부적으로 `tools/mcp_servers.py:enabled_servers()` 의 stdio MCP 서버들을 spawn·initialize 하고
+     각 서버에 `tools/list` 를 호출 (`mcp_client.py:list_tools`)
+   - 도구 이름을 `<server>___<tool>` 로 prefix 해 합침 (예전 Gateway namespacing 과 동일 형태)
 2. 각 도구 spec 의 `inputSchema` (JSON Schema) → `pydantic.create_model` 로 args model 동적 생성
 3. `StructuredTool.from_function` 으로 LangChain Tool 만듦
 4. invoker 는 thin wrapper — 호출 받으면 None 인자 제거 + `MCPClient.call(...)` + 응답 12k 자 truncate
 
-도구 이름 변환 — Gateway 가 namespacing 한 `community-mysql___mysql_query` 를 LangChain 호환 식별자 `community_mysql__mysql_query` 로 (`_safe_tool_name`).
-
-Gateway 가 자동 끼워넣는 검색 도구 1 개 (`x_amz_bedrock_agentcore_search`) 는 자동 제외 (`_BUILTIN_TOOLS_TO_SKIP`).
+도구 이름 변환 — `community-mysql___mysql_query` 를 LangChain 호환 식별자 `community_mysql__mysql_query` 로 (`_safe_tool_name`).
 
 ### 4-3. 언제 도구 카탈로그를 가져오나
 
@@ -348,11 +342,11 @@ Gateway 가 자동 끼워넣는 검색 도구 1 개 (`x_amz_bedrock_agentcore_se
 
 도구 description 을 바꿨는데 컨테이너가 안 죽었으면 반영 안 됨 → 이미지 재빌드/Runtime update 가 필요.
 
-### 4-4. 등록된 Gateway target 10 개와 도구 수
+### 4-4. 로컬 stdio MCP 서버 10 개와 도구 수
 
-`scripts/register_gateway_targets.py:359` 의 `_TOOL_TARGETS` 와 `mcp_tools/<dir>/tool_io.json` 기준:
+`agent/src/dbaops_agent/tools/mcp_servers.py` 의 `SERVERS` 기준 (서버 이름 = 예전 Gateway target 이름):
 
-| Target | 출처 | 도구 수 | 주요 도구 |
+| 서버 (prefix) | 출처 | 도구 수 | 주요 도구 |
 |---|---|---|---|
 | `rds-pi` | 우리 PoC | 1 | `rds_performance_insights` (DBInstanceIdentifier auto-resolve) |
 | `msk-metrics` | 우리 PoC | 1 | `msk_metrics` (Cluster Name + Topic + Consumer Group dim auto-wiring) |
@@ -367,18 +361,18 @@ Gateway 가 자동 끼워넣는 검색 도구 1 개 (`x_amz_bedrock_agentcore_se
 
 총 **52** 개. 자동 빌드 시 LLM 한테 모두 노출.
 
-### 4-5. PoC 특화 변환은 어디로 갔는가
+### 4-5. PoC 특화 변환은 어디에 있는가
 
-수동 wrapper 가 사라졌으니 변환 로직은 **백엔드 Lambda handler** 에 들어있다:
+PoC 도구는 이제 컨테이너 안 **FastMCP stdio 서버**(`agent/.../tools/poc_servers/`)에 들어있다 (기존 Lambda handler 로직을 그대로 이식):
 
 | 변환 | 위치 |
 |---|---|
-| `rds_performance_insights` 의 `db_id` 가 DBInstanceIdentifier 면 RDS DescribeDBInstances 로 DbiResourceId 자동 변환 | `mcp_tools/rds_pi/handler.py:_resolve_dbi_resource_id` |
-| `rds_performance_insights` 의 `group_by` 가 dimension full-name 이면 prefix 로 truncate | `mcp_tools/rds_pi/handler.py:_normalize_group` |
-| `msk_metrics` 의 메트릭별 dimension 자동 wiring (BytesIn → Topic, MaxOffsetLag → Topic+ConsumerGroup) | `mcp_tools/msk_metrics/handler.py:_build_dimensions` |
+| `rds_performance_insights` 의 `db_id` 가 DBInstanceIdentifier 면 RDS DescribeDBInstances 로 DbiResourceId 자동 변환 | `tools/poc_servers/rds_pi.py:_resolve_dbi_resource_id` |
+| `rds_performance_insights` 의 `group_by` 가 dimension full-name 이면 prefix 로 truncate | `tools/poc_servers/rds_pi.py:_normalize_group` |
+| `msk_metrics` 의 메트릭별 dimension 자동 wiring (BytesIn → Topic, MaxOffsetLag → Topic+ConsumerGroup) | `tools/poc_servers/msk_metrics.py:_build_dimensions` |
 | MySQL `EXPLAIN ANALYZE` / `EXPLAIN FORMAT=` 거부 사실은 도메인 prompt 에 명시 | `prompts/domain_db_metric.md` |
-| AWS API 응답 정제 (RDS/EC2/MSK 메타) | `mcp_tools/aws_api/handler.py` |
-| S3 listing-first + gz 디코딩 | `mcp_tools/s3_log_fetch/handler.py` |
+| AWS API 응답 정제 (RDS/EC2/MSK 메타) | `tools/poc_servers/aws_api.py` |
+| S3 listing-first + gz 디코딩 | `tools/poc_servers/s3_log_fetch.py` |
 
 ---
 
@@ -403,33 +397,20 @@ CMD ["python", "-m", "dbaops_agent.runtime_entry"]
 
 `runtime_entry.serve()` 가 `ThreadingHTTPServer` 로 `:8080/ping`, `:8080/invocations` 처리. POST `/invocations` 에서 `Accept: application/x-ndjson` 또는 `request.stream=true` 면 NDJSON streaming, 아니면 동기 JSON 응답.
 
-런타임 환경변수 (terraform output 으로 주입):
-- `BEDROCK_MODEL_ID`, `BEDROCK_REGION`
-- `GATEWAY_ENDPOINT`, `COGNITO_TOKEN_URL`, `COGNITO_CLIENT_ID`, `COGNITO_CLIENT_SECRET`, `COGNITO_SCOPE`
+런타임 환경변수 (`scripts/register_runtime.py` 가 terraform output `mcp_runtime_env` 에서 주입):
+- `BEDROCK_MODEL_ID`, `BEDROCK_REGION`, `AWS_REGION`
+- MCP 접속: `PG_HOST` / `PG_DBNAME` / `PG_SECRET_ARN` / `PG_PORT`, `MYSQL_HOST` / `MYSQL_DB` / `MYSQL_SECRET_ARN` / `MYSQL_PORT`, `PROMETHEUS_URL`, `KAFKA_CLUSTER_NAME` / `KAFKA_DEFAULT_TOPIC` / `KAFKA_DEFAULT_CG` (빈 값이면 해당 MCP 서버 비활성)
 - `INFRA_PROM_INSTANCE_ID`, `INFRA_AURORA_WRITER_ID`, `INFRA_AURORA_READER_ID`, `INFRA_AURORA_CLUSTER_ID`, `INFRA_MYSQL_DB_ID`, `INFRA_MSK_CLUSTER_NAME`, `INFRA_LOG_BUCKET`
 - `TOOL_BUDGET=128`, `LOG_LEVEL=INFO`, `DBAOPS_IGNORE_BUDGET=1`
 
-### 5-2. Gateway
+> 더 이상 `GATEWAY_ENDPOINT` / `COGNITO_*` 는 없다. MCP 호출은 컨테이너 내부 stdio 라 인증 토큰이 필요 없다.
 
-| 속성 | 값 |
-|---|---|
-| 이름 | `dbaops-poc` |
-| MCP endpoint | `https://dbaops-poc-tjefplfunu.gateway.bedrock-agentcore.ap-northeast-2.amazonaws.com/mcp` |
-| 인증 | Cognito JWT (client_credentials flow) |
-| Role | `dbaops-poc-agentcore-gateway` |
+### 5-2. Gateway / Cognito — 제거됨
 
-10 개 Lambda target 등록 (`scripts/register_gateway_targets.py:_TOOL_TARGETS`). target 이름은 `<dash-case>` (예: `community-mysql`), Gateway 가 도구 노출 시 `<target>___<tool>` 형태로 namespacing 한다.
-
-### 5-3. Cognito
-
-| 리소스 | 위치 |
-|---|---|
-| User pool | `dbaops-poc` (`infra/modules/agentcore/main.tf:25`) |
-| Resource server | `dbaops-gateway` with scope `invoke` (라인 48) |
-| Client | `dbaops-poc-streamlit` — `client_credentials` flow, secret 발급 (라인 59) |
-| Domain | `dbaops-poc-ap-northeast-2.auth.<region>.amazoncognito.com` |
-
-토큰 URL: `https://<domain>/oauth2/token`. Agent 컨테이너의 `MCPClient._CognitoTokenProvider` (`mcp_client.py:37`) 가 만료 30 초 전 자동 갱신.
+예전 아키텍처의 AgentCore Gateway 와 Cognito user pool 은 **제거됐다**. MCP 서버가
+컨테이너 내부 stdio 자식 프로세스이므로 외부 MCP 엔드포인트도, JWT 인증도 필요 없다.
+도구 호출은 `tools/mcp_client.py` 의 stdio 멀티플렉서(백그라운드 asyncio 루프 + 서버별
+워커)가 라우팅한다. UI → Runtime 호출은 그대로 SigV4(IAM) invoke_agent_runtime 이다.
 
 ---
 
@@ -440,26 +421,26 @@ CMD ["python", "-m", "dbaops_agent.runtime_entry"]
 | 모듈 | 역할 |
 |---|---|
 | `network` | VPC + 2 AZ private/public subnet + NAT |
-| `iam` | MCP Lambda base role (RDS/PI/CloudWatch/MSK/S3 RO 권한) |
+| (제거됨) `iam` | MCP Lambda base role — 권한은 `agentcore` 의 Runtime 실행 역할로 이전 |
 | `s3_logs` | 로그 적재용 S3 bucket |
 | `ec2_prometheus` | self-hosted Prometheus + node_exporter EC2 |
 | `aurora_postgres` | Aurora PG 1 writer + 1 reader. `pg_stat_statements`, `auto_explain`, `log_lock_waits` 활성화 |
 | `rds_mysql` | RDS MySQL. `performance_schema=ON`, `slow_query_log=ON`, `long_query_time=0.3s`, `log_output=TABLE` |
 | `msk_serverless` | MSK Serverless cluster |
-| `agentcore` | ECR repo, Cognito, Runtime/Gateway IAM role |
+| `agentcore` | ECR repo, AgentCore Runtime 실행 IAM role (rds/pi/cloudwatch/logs/ec2/kafka/s3/secrets 데이터 권한 포함). Cognito/Gateway 없음 |
 | `ecs_generators` | 시나리오 부하/로그 generator (Fargate Spot) + EventBridge Scheduler |
-| `lambda_mcp_image` | 10 MCP Lambda 의 공통 모듈 (이미지 기반) |
+| (제거됨) `lambda_mcp_image` | 옛 10 MCP Lambda 모듈 — MCP 가 컨테이너 내장으로 전환되며 삭제 |
 | `observability` | (옵션) |
 
 ### 6-1. 배포 흐름 (2-pass)
 
 처음 띄울 때:
-1. `terraform apply -var=mcp_images_pushed=false` — ECR repo / 인프라만 생성. Lambda 함수는 `count=0`.
-2. `scripts/build_mcp_images.sh` + `scripts/build_agent_image.sh` + `scripts/build_generator_images.sh` — 이미지 push.
-3. `terraform apply -var=mcp_images_pushed=true` — Lambda 함수 생성/갱신.
-4. `python scripts/register_gateway_targets.py` — Gateway target 10 개 + Runtime 멱등 등록/갱신.
+1. `terraform apply -var=streamlit_image_pushed=false` — ECR repo / Runtime 역할 / ECS / ALB / CloudFront 생성.
+2. `scripts/build_agent_image.sh` (10 MCP 서버 내장) + `scripts/build_streamlit_image.sh` — 이미지 push.
+3. `python scripts/register_runtime.py` — AgentCore Runtime 멱등 등록/갱신 + MCP 접속 env 주입.
+4. `terraform apply -var=streamlit_image_pushed=true -var=agentcore_runtime_arn=<arn>` — Streamlit service 생성.
 
-이후 변경 시 → §9 의 표 참고.
+MCP Lambda / Gateway / Cognito 단계는 없다. 이후 변경 시 → §9 의 표 참고.
 
 ### 6-2. ECS 시나리오 generators
 
@@ -558,13 +539,12 @@ streamlit 의 `line_chart / bar_chart / area_chart / scatter_chart / dataframe` 
 
 | 변경한 파일 | 다시 해야 할 것 |
 |---|---|
-| `agent/src/dbaops_agent/*.py` (그래프, 프롬프트 로더, mcp_client) | `scripts/build_agent_image.sh` + `aws bedrock-agentcore-control update-agent-runtime` |
+| `agent/src/dbaops_agent/*.py` (그래프, mcp_client, mcp_servers) | `scripts/build_agent_image.sh` + `python scripts/register_runtime.py` |
+| `agent/src/dbaops_agent/tools/poc_servers/*.py` (PoC MCP 서버) | 위와 동일 (이미지에 포함됨) |
 | `agent/src/dbaops_agent/prompts/*.md` | 위와 동일 (이미지에 .md 가 포함됨) |
-| `mcp_tools/<dir>/handler.py` | 해당 디렉토리 `Dockerfile` 빌드 + ECR push + `aws lambda update-function-code` |
-| `mcp_tools/<dir>/tool_io.json` (description 만 변경) | `python scripts/register_gateway_targets.py` (Lambda 재배포 불필요) |
-| Terraform 모듈 | `terraform apply` (필요 시 `mcp_images_pushed` 토글) |
+| MCP 접속 env (PG/MySQL/Prometheus/MSK tfvars) | `terraform apply` 후 `python scripts/register_runtime.py` |
+| Terraform 모듈 | `terraform apply` |
 | `ui/streamlit/*.py` | Streamlit 재시작만 (`scripts/run_streamlit.sh`) |
-| `generators/data_generator/workloads/*.py` | `scripts/build_generator_images.sh` |
 
 ---
 
@@ -577,17 +557,16 @@ streamlit 의 `line_chart / bar_chart / area_chart / scatter_chart / dataframe` 
 | Single 그래프 | `agent/src/dbaops_agent/single_graph.py` |
 | LLM 클라이언트 | `agent/src/dbaops_agent/llm.py` |
 | MCP 자동 빌드 | `agent/src/dbaops_agent/tools/mcp_auto.py` |
-| MCP HTTP 클라이언트 | `agent/src/dbaops_agent/tools/mcp_client.py` |
+| MCP stdio 멀티플렉서 | `agent/src/dbaops_agent/tools/mcp_client.py` |
+| 로컬 MCP 서버 레지스트리 | `agent/src/dbaops_agent/tools/mcp_servers.py` |
+| PoC FastMCP 서버 | `agent/src/dbaops_agent/tools/poc_servers/<name>.py` |
 | 도메인 프롬프트 | `agent/src/dbaops_agent/prompts/` |
 | Streamlit 메인 | `ui/streamlit/app.py` |
 | 채팅 카드 + 차트 | `ui/streamlit/components/view_swarm.py` |
 | 시나리오 모니터 | `ui/streamlit/components/view_generators.py` |
-| Lambda MCP handler | `mcp_tools/<target>/handler.py` |
-| Lambda tool schema | `mcp_tools/<target>/tool_io.json` |
-| Gateway 등록 스크립트 | `scripts/register_gateway_targets.py` |
-| Agent 이미지 빌드 | `scripts/build_agent_image.sh` |
-| MCP Lambda 이미지 빌드 | `scripts/build_mcp_images.sh` |
-| Terraform env | `infra/envs/poc/` |
+| Runtime 등록 스크립트 | `scripts/register_runtime.py` |
+| Agent 이미지 빌드 (MCP 서버 내장) | `scripts/build_agent_image.sh` |
+| Terraform env | `infra/envs/customer/` |
 | Terraform 모듈 | `infra/modules/<name>/` |
 
 ---

@@ -26,12 +26,6 @@ variable "bedrock_model_id" {
 # 이미지 push 토글 — 2-pass apply 흐름
 ############################################
 
-variable "mcp_images_pushed" {
-  description = "MCP Lambda 이미지 push 후 true. 첫 apply 는 false (ECR repo 만)."
-  type        = bool
-  default     = false
-}
-
 variable "streamlit_image_pushed" {
   description = "Streamlit 이미지 push 후 true. 첫 apply 는 false (ALB/CF 만)."
   type        = bool
@@ -186,11 +180,11 @@ variable "customer_mysql_db_id" {
 }
 
 ############################################
-# AgentCore Runtime ARN — register_gateway_targets.py 가 만든 후 -var 로 주입
+# AgentCore Runtime ARN — register_runtime.py 가 만든 후 -var 로 주입
 ############################################
 
 variable "agentcore_runtime_arn" {
-  description = "register 스크립트 실행 후 ARN 을 -var 로 주입. 비어있으면 Streamlit task 가 경고만 표시."
+  description = "register_runtime.py 실행 후 ARN 을 -var 로 주입. 비어있으면 Streamlit task 가 경고만 표시."
   type        = string
   default     = ""
 }

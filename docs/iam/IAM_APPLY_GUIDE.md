@@ -12,7 +12,7 @@ DBAOps-Agent 배포 담당자에게 권한을 부여하는 절차. 4 가지 방�
 |---|---|---|
 | `dbaops-deployer-policy.json` | 통합본 (1개) | 7,455 자 — managed 한계 6,144 자 초과. **inline policy 또는 customer managed policy 로만 사용 가능** |
 | `dbaops-deployer-policy-1-compute.json` | compute (VPC/ELB/CloudFront/Lambda/ECS/ECR) | 4,570 자 — managed OK |
-| `dbaops-deployer-policy-2-data.json` | data + auth + observability (S3/IAM/Cognito/Secrets/Logs/Bedrock/STS/**DynamoDB state lock**/**RDS·Kafka describe for customer lookup**) | 3,645 자 — managed OK |
+| `dbaops-deployer-policy-2-data.json` | data + observability (S3/IAM/Secrets/Logs/Bedrock/STS/**DynamoDB state lock**/**RDS·Kafka describe for customer lookup**) | 3,645 자 — managed OK |
 
 → **권장: 분할본 2개를 customer managed policy 로 만들고 사용자에게 둘 다 attach**.
 
@@ -55,7 +55,7 @@ aws iam create-policy \
 aws iam create-policy \
   --policy-name DBAOpsAgentDeployerData \
   --policy-document file://dbaops-deployer-policy-2-data.json \
-  --description "DBAOps-Agent deploy — S3/IAM/Cognito/Secrets/Logs/Bedrock"
+  --description "DBAOps-Agent deploy — S3/IAM/Secrets/Logs/Bedrock"
 
 # Account ID 캡처
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
@@ -100,7 +100,7 @@ Resources:
     Type: AWS::IAM::ManagedPolicy
     Properties:
       ManagedPolicyName: DBAOpsAgentDeployerData
-      Description: "DBAOps-Agent deploy — S3/IAM/Cognito/Secrets/Logs/Bedrock"
+      Description: "DBAOps-Agent deploy — S3/IAM/Secrets/Logs/Bedrock"
       PolicyDocument: !Include dbaops-deployer-policy-2-data.json
 
   Attach:
@@ -129,7 +129,7 @@ resource "aws_iam_policy" "compute" {
 
 resource "aws_iam_policy" "data" {
   name        = "DBAOpsAgentDeployerData"
-  description = "DBAOps-Agent deploy - S3/IAM/Cognito/Secrets/Logs/Bedrock"
+  description = "DBAOps-Agent deploy - S3/IAM/Secrets/Logs/Bedrock"
   policy      = file("${path.module}/dbaops-deployer-policy-2-data.json")
 }
 

@@ -1,28 +1,25 @@
-"""rds_pi Lambda — Performance Insights top SQL by AAS.
+"""rds-pi 로컬 MCP 서버 — Performance Insights top SQL by AAS.
 
-입력: {"db_id", "start", "end", "group_by": "db.sql_tokenized" | "db.wait_event" | ...}
-출력: {"top_sql": [{"statement"|"label", "aas"}]}
+기존 mcp_tools/rds_pi/handler.py 의 로직을 그대로 이식.
 
-PI 의 GroupBy.Group 은 dimension 의 prefix 임 (예: "db.sql_tokenized" group 의 dimension 은
-db.sql_tokenized.statement / db.sql_tokenized.id / db.sql_tokenized.db_id 등). 그래서
-사용자가 흔히 적는 ".statement" 같은 dimension name 을 group 으로 보내면 InvalidArgument.
-이 핸들러는 자동으로 group prefix 만 잘라 보낸다.
-
-또한 PI 의 Identifier 는 **DbiResourceId (db-XXXX)** 만 받음. agent 가 흔히 보내는
-DBInstanceIdentifier (예: 'dbaops-poc-aurora-pg-writer') 는 NotAuthorized 떨어짐.
-'db-' prefix 가 없으면 RDS describe 로 자동 변환한다.
+PI 의 GroupBy.Group 은 dimension 의 prefix 임. 사용자가 '.statement' 같은 dimension
+full name 을 group 으로 보내면 InvalidArgument 가 나므로 group prefix 만 잘라 보낸다.
+또한 PI 의 Identifier 는 DbiResourceId (db-XXXX) 만 받으므로 DBInstanceIdentifier 가
+들어오면 RDS describe 로 자동 변환한다.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 from functools import lru_cache
 
 import boto3
+from mcp.server.fastmcp import FastMCP
 
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
+logging.basicConfig(level="INFO")
+logger = logging.getLogger("rds_pi")
+
+mcp = FastMCP("rds-pi")
 
 pi = boto3.client("pi")
 rds = boto3.client("rds")
@@ -47,6 +44,7 @@ def _resolve_dbi_resource_id(identifier: str) -> str:
         logger.warning("describe_db_instances(%s) failed: %s", identifier, e)
     return identifier
 
+
 _VALID_GROUPS = {
     "db.sql_tokenized": "db.sql_tokenized.statement",
     "db.sql":           "db.sql.statement",
@@ -60,15 +58,11 @@ _VALID_GROUPS = {
 
 
 def _normalize_group(name: str) -> tuple[str, str]:
-    """LLM/사용자가 dimension 풀네임을 줘도 group prefix 로 정규화.
-
-    예) 'db.sql_tokenized.statement' → group='db.sql_tokenized', label_dim='db.sql_tokenized.statement'
-    """
+    """LLM/사용자가 dimension 풀네임을 줘도 group prefix 로 정규화."""
     if not name:
         return "db.sql_tokenized", "db.sql_tokenized.statement"
     if name in _VALID_GROUPS:
         return name, _VALID_GROUPS[name]
-    # dimension full name? truncate after first 2 dotted segments
     parts = name.split(".")
     if len(parts) >= 2:
         prefix = ".".join(parts[:2])
@@ -77,25 +71,38 @@ def _normalize_group(name: str) -> tuple[str, str]:
     return "db.sql_tokenized", "db.sql_tokenized.statement"
 
 
-def handler(event: dict, _ctx) -> dict:
-    body = event.get("body") or event
-    if isinstance(body, str):
-        body = json.loads(body)
+@mcp.tool()
+def rds_performance_insights(db_id: str, start: str, end: str,
+                             group_by: str = "db.sql_tokenized") -> dict:
+    """RDS Performance Insights — top SQL by AAS for a given window.
 
-    group, label_dim = _normalize_group(body.get("group_by") or "db.sql_tokenized")
-    db_id = _resolve_dbi_resource_id(body["db_id"])
+    Handler accepts both DBInstanceIdentifier (e.g. 'dbaops-poc-aurora-pg-writer') and
+    DbiResourceId ('db-XXXX'); DBInstanceIdentifier is auto-resolved via RDS
+    DescribeDBInstances. group_by accepts a PI group prefix ('db.sql_tokenized' /
+    'db.wait_event' / 'db.host' / 'db.user' / 'db.application') OR a full dimension name
+    (e.g. 'db.sql_tokenized.statement') — truncated to prefix automatically.
+    Returns {group, top_sql:[{label, statement, dimensions, aas}]}.
+
+    Args:
+        db_id:    DBInstanceIdentifier or DbiResourceId ('db-XXXX'). Both accepted.
+        start:    ISO8601 UTC start time.
+        end:      ISO8601 UTC end time.
+        group_by: PI group prefix or dimension name. Default 'db.sql_tokenized'.
+    """
+    group, label_dim = _normalize_group(group_by or "db.sql_tokenized")
+    resolved = _resolve_dbi_resource_id(db_id)
 
     resp = pi.get_resource_metrics(
         ServiceType="RDS",
-        Identifier=db_id,
+        Identifier=resolved,
         MetricQueries=[
             {
                 "Metric": "db.load.avg",
                 "GroupBy": {"Group": group, "Limit": 10},
             }
         ],
-        StartTime=body["start"],
-        EndTime=body["end"],
+        StartTime=start,
+        EndTime=end,
         PeriodInSeconds=60,
     )
     top: list[dict] = []
@@ -104,10 +111,14 @@ def handler(event: dict, _ctx) -> dict:
         values = s.get("DataPoints") or []
         avg = sum(p["Value"] for p in values) / max(len(values), 1)
         top.append({
-            "label":     dims.get(label_dim) or "",
-            "statement": dims.get("db.sql_tokenized.statement", ""),
+            "label":      dims.get(label_dim) or "",
+            "statement":  dims.get("db.sql_tokenized.statement", ""),
             "dimensions": dims,
-            "aas":       avg,
+            "aas":        avg,
         })
     top.sort(key=lambda x: x["aas"], reverse=True)
     return {"group": group, "top_sql": top[:10]}
+
+
+if __name__ == "__main__":
+    mcp.run()

@@ -2,17 +2,17 @@
 # DBAOps-Agent — customer 환경
 ############################################
 # 고객이 자기 PG/MySQL/Prometheus/MSK/S3 를 보유한 상태에서
-# agent + UI + MCP Lambda + AgentCore 만 배포한다.
+# agent + UI + AgentCore 만 배포한다.
+# MCP 도구는 별도 Lambda/Gateway 가 아니라 에이전트(AgentCore Runtime) 컨테이너 안에서
+# stdio MCP 서버로 직접 구동된다. 따라서 MCP Lambda / Gateway / Cognito 가 없다.
 #
 # 2-pass apply 흐름:
-#   1) terraform apply -var=mcp_images_pushed=false -var=streamlit_image_pushed=false
-#      → ECR repo / VPC(옵션) / IAM / ALB / CloudFront 만 생성
-#   2) build_*.sh 로 이미지 push
-#   3) terraform apply -var=mcp_images_pushed=true -var=streamlit_image_pushed=false
-#      → 10 MCP Lambda 생성
-#   4) python scripts/register_gateway_targets.py
-#      → AgentCore Gateway / Runtime 등록 (terraform 외부)
-#   5) terraform apply -var=mcp_images_pushed=true -var=streamlit_image_pushed=true \
+#   1) terraform apply -var=streamlit_image_pushed=false
+#      → ECR repo / VPC(옵션) / Runtime IAM 역할 / ECS cluster / ALB / CloudFront 생성
+#   2) build_agent_image.sh + build_streamlit_image.sh 로 이미지 push
+#   3) ENV=customer python scripts/register_runtime.py
+#      → AgentCore Runtime 등록/갱신 (terraform 외부) + MCP 접속 env 주입
+#   4) terraform apply -var=streamlit_image_pushed=true \
 #                       -var=agentcore_runtime_arn=<arn>
 #      → Streamlit ECS service 생성
 
@@ -38,17 +38,10 @@ locals {
 }
 
 ############################################
-# IAM (MCP Lambda base role)
+# AgentCore (ECR + Runtime 실행 역할)
 ############################################
-
-module "iam" {
-  source      = "../../modules/iam"
-  environment = var.environment
-}
-
-############################################
-# AgentCore (ECR + Cognito + IAM roles)
-############################################
+# MCP 서버가 컨테이너 안에서 Runtime 역할로 AWS 를 호출하므로, 데이터 접근 권한은
+# agentcore 모듈의 Runtime 역할 정책에 포함돼 있다 (별도 MCP Lambda base role 없음).
 
 module "agentcore" {
   source           = "../../modules/agentcore"
@@ -77,166 +70,6 @@ resource "aws_ecs_cluster_capacity_providers" "this" {
     capacity_provider = "FARGATE_SPOT"
     weight            = 1
     base              = 0
-  }
-}
-
-############################################
-# 10 MCP Lambda — env_vars 가 customer 변수로 주입
-############################################
-
-# 우리 PoC 4개 — 변환 로직이 handler 안에 있음
-
-module "lambda_rds_pi" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "rds-pi"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 30
-  memory_size  = 512
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-  env_vars     = {}
-}
-
-module "lambda_msk_metrics" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "msk-metrics"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 30
-  memory_size  = 512
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-
-  env_vars = {
-    KAFKA_CLUSTER_NAME  = var.customer_msk_cluster_name
-    KAFKA_DEFAULT_TOPIC = var.customer_kafka_default_topic
-    KAFKA_DEFAULT_CG    = var.customer_kafka_default_cg
-  }
-}
-
-module "lambda_s3_log_fetch" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "s3-log-fetch"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 60
-  memory_size  = 512
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-  env_vars     = {}
-}
-
-module "lambda_aws_api" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "aws-api"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 60
-  memory_size  = 512
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-  env_vars     = {}
-}
-
-# awslabs MCP wrap 3개
-
-module "lambda_awslabs_cloudwatch" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "awslabs-cloudwatch"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 60
-  memory_size  = 1024
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-  env_vars     = {}
-}
-
-module "lambda_awslabs_aws_doc" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "awslabs-aws-doc"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 30
-  memory_size  = 512
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-  env_vars     = {}
-}
-
-module "lambda_awslabs_aws_api" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "awslabs-aws-api"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 60
-  memory_size  = 1024
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-  env_vars     = {}
-}
-
-# community MCP wrap 3개
-
-module "lambda_community_prometheus" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "community-prometheus"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 30
-  memory_size  = 512
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-
-  env_vars = {
-    PROMETHEUS_URL = var.customer_prometheus_url
-  }
-}
-
-module "lambda_community_postgres" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "community-postgres"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 60
-  memory_size  = 1024
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-
-  env_vars = {
-    PG_HOST       = var.customer_pg_host
-    PG_DBNAME     = var.customer_pg_dbname
-    PG_SECRET_ARN = var.customer_pg_secret_arn
-    PG_PORT       = "5432"
-  }
-}
-
-module "lambda_community_mysql" {
-  source       = "../../modules/lambda_mcp_image"
-  environment  = var.environment
-  tool_name    = "community-mysql"
-  image_pushed = var.mcp_images_pushed
-  timeout      = 60
-  memory_size  = 1024
-  vpc_id       = local.vpc_id
-  subnet_ids   = local.private_subnet_ids
-  role_arn     = module.iam.mcp_lambda_base_role_arn
-
-  env_vars = {
-    MYSQL_HOST       = var.customer_mysql_host
-    MYSQL_DB         = var.customer_mysql_dbname
-    MYSQL_SECRET_ARN = var.customer_mysql_secret_arn
-    MYSQL_PORT       = "3306"
   }
 }
 

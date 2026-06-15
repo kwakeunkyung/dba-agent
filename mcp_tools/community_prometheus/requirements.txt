@@ -1,2 +1,0 @@
-run-mcp-servers-with-aws-lambda>=0.5.19
-prometheus-mcp-server>=1.6.1

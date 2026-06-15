@@ -67,3 +67,6 @@ ui/streamlit/streamlit.log
 # 환경별 실제 변수/백엔드 (template 만 commit)
 infra/envs/*/terraform.tfvars
 infra/envs/*/backend.tf
+
+# 민감 — 실제 AWS 계정/KMS/Secret ARN. 커밋 금지
+dbadmin_policy.txt

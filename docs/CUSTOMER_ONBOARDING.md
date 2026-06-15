@@ -120,18 +120,6 @@ DBAOps-Agent 배포를 위해 다음 IAM Policy 생성 + 배포 담당자에게 
       ]
     },
     {
-      "Sid": "Lambda",
-      "Effect": "Allow",
-      "Action": [
-        "lambda:CreateFunction", "lambda:DeleteFunction", "lambda:UpdateFunctionCode", "lambda:UpdateFunctionConfiguration",
-        "lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:ListFunctions",
-        "lambda:AddPermission", "lambda:RemovePermission", "lambda:GetPolicy",
-        "lambda:TagResource", "lambda:UntagResource", "lambda:ListTags",
-        "lambda:PutFunctionConcurrency", "lambda:DeleteFunctionConcurrency"
-      ],
-      "Resource": "arn:aws:lambda:*:*:function:dbaops-*"
-    },
-    {
       "Sid": "ECS",
       "Effect": "Allow",
       "Action": [
@@ -174,17 +162,6 @@ DBAOps-Agent 배포를 위해 다음 IAM Policy 생성 + 배포 담당자에게 
         "arn:aws:iam::*:role/dbaops-*",
         "arn:aws:iam::*:instance-profile/dbaops-*"
       ]
-    },
-    {
-      "Sid": "Cognito",
-      "Effect": "Allow",
-      "Action": [
-        "cognito-idp:CreateUserPool", "cognito-idp:DeleteUserPool", "cognito-idp:UpdateUserPool", "cognito-idp:DescribeUserPool",
-        "cognito-idp:CreateUserPoolDomain", "cognito-idp:DeleteUserPoolDomain", "cognito-idp:DescribeUserPoolDomain",
-        "cognito-idp:CreateUserPoolClient", "cognito-idp:DeleteUserPoolClient", "cognito-idp:UpdateUserPoolClient", "cognito-idp:DescribeUserPoolClient",
-        "cognito-idp:CreateResourceServer", "cognito-idp:DeleteResourceServer", "cognito-idp:UpdateResourceServer", "cognito-idp:DescribeResourceServer", "cognito-idp:ListResourceServers"
-      ],
-      "Resource": "*"
     },
     {
       "Sid": "Secrets",
@@ -301,16 +278,21 @@ aws dynamodb create-table \
 
 ---
 
-## 5. 5단계 배포 — README 의 "5단계 배포" 그대로
+## 5. 배포 — README 의 "5단계 배포" 그대로
 
 상세는 [../README.md](../README.md) 의 "5단계 배포" 섹션.
 
 요약:
 1. `terraform.tfvars` 채우기 (외부 자원 + identifiers)
-2. 1차 `terraform apply -var=mcp_images_pushed=false -var=streamlit_image_pushed=false`
-3. `bash scripts/build_*.sh` 3종
-4. 2차 apply + `ENV=customer python scripts/register_gateway_targets.py`
-5. 3차 apply 후 `terraform output streamlit_url`
+2. 1차 `terraform apply -var=streamlit_image_pushed=false`
+3. `bash scripts/build_agent_image.sh` + `bash scripts/build_streamlit_image.sh`
+4. `ENV=customer python scripts/register_runtime.py` (Runtime 등록 + MCP 접속 env 주입)
+5. 2차 apply (`-var=streamlit_image_pushed=true -var=agentcore_runtime_arn=<arn>`) 후 `terraform output streamlit_url`
+
+> **MCP 는 별도 Lambda 가 아니라 에이전트 컨테이너 안 stdio 서버다.** 그래서 운영자 IAM 에서
+> `lambda:*` / `cognito-idp:*` 는 더 이상 필요 없다 (위 정책에서 제거됨). 대신 컨테이너 안
+> MCP 서버가 PG/MySQL/Prometheus 에 도달할 수 있도록 **AgentCore Runtime 의 네트워크/SG** 가
+> 그 자원들에 인바운드 허용돼 있어야 한다.
 
 ---
 
@@ -319,7 +301,8 @@ aws dynamodb create-table \
 | 증상 | 원인 / 해결 |
 |---|---|
 | 첫 apply 가 `AccessDenied` | 위 IAM policy 누락 액션. 에러 메시지의 액션 추가 요청 |
-| Lambda 가 RDS 에 도달 못 함 (timeout) | 고객 RDS SG 가 Lambda SG 의 인바운드 미허용. `lambda_community_postgres` 의 SG ID 를 RDS SG 에 추가 |
+| 에이전트가 RDS/PG 에 도달 못 함 (도구 timeout) | 고객 RDS SG 가 AgentCore Runtime 네트워크의 인바운드 미허용. Runtime VPC/SG 를 RDS SG 인바운드에 추가 |
 | Streamlit 이 502 | ECS task 가 떠있는지 (`aws ecs describe-services ... --cluster dbaops-customer`) 확인. ALB target health 도 |
-| `register_gateway_targets.py` 가 ENV mismatch | `ENV=customer` 명시했는지. default 는 `customer` 지만 옛 PoC 와 혼동 시 명시 |
+| `register_runtime.py` 가 ENV mismatch | `ENV=customer` 명시했는지 확인 |
+| 특정 MCP 도구가 안 보임 (PG/MySQL/Prometheus) | 해당 접속 env(`PG_HOST` 등)가 비어 그 MCP 서버가 비활성화된 것. tfvars 채우고 `register_runtime.py` 재실행 |
 | Bedrock 호출에 `AccessDenied` | IAM policy 의 `bedrock:InvokeModel` 액션 부여됐는지 확인. 또는 region 이 모델 지원 region 인지 (ap-northeast-2 권장) |

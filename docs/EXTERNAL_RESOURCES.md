@@ -33,28 +33,30 @@ prompt 의 `<infra_identifiers>` 섹션이 자동으로 채워진다. RDS/EC2 �
 배포 전에 클라우드 팀과 다음 확인:
 
 - [ ] 위 VPC 에 NAT 가 있어 ECR pull 가능
-- [ ] Lambda 가 도달해야 하는 RDS / Prometheus / MSK SG 에 **새로 생성될 MCP Lambda SG (terraform 이 만듦)** 의 인바운드 허용
-  - 첫 apply 후 SG ID 가 outputs 에 노출 안 되니 Lambda 자원에서 직접 확인 후 수동 추가 (또는 customer 측에서 미리 wide-open)
+- [ ] **AgentCore Runtime(에이전트 컨테이너)이 도달해야 하는 RDS / Prometheus / MSK SG 인바운드 허용** — 컨테이너 안 MCP 서버가 직접 접속 (예전 MCP Lambda SG 대신 Runtime 네트워크)
+  - customer 측에서 미리 wide-open 하거나, Runtime 네트워크/SG 확정 후 수동 추가
 - [ ] Streamlit ALB 의 SG 가 CloudFront prefix list 만 허용 (default 동작 — 추가 작업 X)
 
-## Lambda 환경변수 매핑 (참고)
+## MCP 접속 환경변수 매핑 (참고)
 
-terraform 이 자동으로 채우는 매핑 — 직접 수정 불필요:
+terraform output `mcp_runtime_env` 가 `customer_*` tfvars 에서 자동으로 만들고,
+`scripts/register_runtime.py` 가 이를 Runtime 환경변수로 주입한다 — 직접 수정 불필요.
+빈 값인 항목은 해당 MCP 서버가 컨테이너 안에서 자동 비활성화된다.
 
-| Lambda | env var | 값 |
+| MCP 서버 | env var | 값 |
 |---|---|---|
 | community-postgres | `PG_HOST`, `PG_DBNAME`, `PG_SECRET_ARN`, `PG_PORT` | customer_pg_* |
 | community-mysql | `MYSQL_HOST`, `MYSQL_DB`, `MYSQL_SECRET_ARN`, `MYSQL_PORT` | customer_mysql_* |
 | community-prometheus | `PROMETHEUS_URL` | customer_prometheus_url |
 | msk-metrics | `KAFKA_CLUSTER_NAME`, `KAFKA_DEFAULT_TOPIC`, `KAFKA_DEFAULT_CG` | customer_msk_*, customer_kafka_* |
-| s3-log-fetch / aws-api / rds-pi / awslabs-* | (도구 호출 인자로 받음) | — |
+| s3-log-fetch / aws-api / rds-pi / awslabs-* | (도구 호출 인자로 받음, 자격증명은 Runtime 롤) | — |
 
-## AgentCore Runtime 환경변수 (register 스크립트가 채움)
+## AgentCore Runtime 환경변수 (register_runtime.py 가 채움)
 
-`scripts/register_gateway_targets.py` 가 다음을 set:
+`scripts/register_runtime.py` 가 다음을 set:
 
-- `BEDROCK_MODEL_ID`, `BEDROCK_REGION`
-- `GATEWAY_ENDPOINT`, `COGNITO_*`
+- `BEDROCK_MODEL_ID`, `BEDROCK_REGION`, `AWS_REGION`
+- 위 표의 MCP 접속 env (terraform output `mcp_runtime_env`)
 - `INFRA_*` — `terraform.tfvars` 의 `customer_*_id` 값. 환경변수 `INFRA_PROM_INSTANCE_ID` 등으로도 override 가능.
 
-→ `terraform.tfvars` 의 `customer_aurora_writer_id` 같은 값이 register 스크립트로 흘러가 Runtime env 가 됨.
+> 더 이상 `GATEWAY_ENDPOINT` / `COGNITO_*` 는 없다 (Gateway/Cognito 제거).

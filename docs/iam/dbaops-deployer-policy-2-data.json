@@ -112,29 +112,6 @@
       ]
     },
     {
-      "Sid": "Cognito",
-      "Effect": "Allow",
-      "Action": [
-        "cognito-idp:CreateUserPool",
-        "cognito-idp:DeleteUserPool",
-        "cognito-idp:UpdateUserPool",
-        "cognito-idp:DescribeUserPool",
-        "cognito-idp:CreateUserPoolDomain",
-        "cognito-idp:DeleteUserPoolDomain",
-        "cognito-idp:DescribeUserPoolDomain",
-        "cognito-idp:CreateUserPoolClient",
-        "cognito-idp:DeleteUserPoolClient",
-        "cognito-idp:UpdateUserPoolClient",
-        "cognito-idp:DescribeUserPoolClient",
-        "cognito-idp:CreateResourceServer",
-        "cognito-idp:DeleteResourceServer",
-        "cognito-idp:UpdateResourceServer",
-        "cognito-idp:DescribeResourceServer",
-        "cognito-idp:ListResourceServers"
-      ],
-      "Resource": "*"
-    },
-    {
       "Sid": "Secrets",
       "Effect": "Allow",
       "Action": [

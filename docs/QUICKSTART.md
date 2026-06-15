@@ -19,7 +19,7 @@ DBAOps-Agent 를 자기 AWS 샌드박스 계정에 띄우는 step-by-step 가이
   - 또는 MSK cluster
   - 또는 S3 log bucket
 - [ ] 위 리소스에 도달 가능한 VPC (subnet + SG)
-- [ ] **VPC private subnet 에 NAT** (Lambda 가 docs.aws.amazon.com / Bedrock / Cognito / Secrets Manager 외부 호출). 없으면 `awslabs-aws-doc` 도구가 동작 안 함, 일부 다른 도구도 timeout. customer VPC 에 NAT 가 없다면 **`create_vpc=true`** 로 신규 VPC 만들어 사용 권장.
+- [ ] **AgentCore Runtime 이 외부 HTTP 도달 가능** (컨테이너 안 MCP 서버가 docs.aws.amazon.com / Bedrock / Secrets Manager 호출). 없으면 `awslabs-aws-doc` 도구가 동작 안 함, 일부 다른 도구도 timeout.
 - [ ] **분석 대상 리소스의 secret 이 `{"username": "...", "password": "..."}` JSON 형식**. RDS 의 `master_user_secret` 자동 발급은 이 형식 ✅. 직접 만든 secret 이라면 키 이름 확인.
 
 위 중 하나도 없으면 PoC 시연 자체가 안 됨. 데모만 보고 싶다면 RDS PG 1대 정도만이라도 미리 띄워둘 것.
@@ -200,11 +200,11 @@ aws s3 ls --region ${REGION}
 
 ### 보안 그룹 — 가장 중요한 사전 확인
 
-**Lambda 가 RDS / Prometheus / MSK 에 도달**하려면 그쪽 SG 의 인바운드에 Lambda SG 허용이 필요해. 첫 apply 까지는 SG ID 를 모르므로:
+**에이전트(AgentCore Runtime)가 RDS / Prometheus / MSK 에 도달**하려면 그쪽 SG 의 인바운드에 Runtime 네트워크 허용이 필요해. (예전엔 MCP Lambda SG 였음 — 이제 컨테이너 안 MCP 서버가 직접 접속)
 
 **옵션 A — 사전에 wide-open**: 위 리소스들의 SG inbound 에 `<VPC CIDR>` 또는 0.0.0.0/0 으로 임시 허용. 데모 후 회수.
 
-**옵션 B — 1차 apply 후 추가**: Lambda 가 만들어지면 그 SG ID 를 RDS/Prometheus/MSK SG inbound 에 추가. 자세히는 step 11.
+**옵션 B — 등록 후 추가**: Runtime 이 만들어지면 그 네트워크/SG 를 RDS/Prometheus/MSK SG inbound 에 추가. 자세히는 step 11.
 
 샌드박스에서 Option A 가 가장 쉬움.
 
@@ -269,17 +269,17 @@ EOF
 
 ---
 
-## 9. 1차 apply — ECR repo / IAM / ALB / CloudFront 인프라
+## 9. 1차 apply — ECR repo / Runtime IAM / ECS / ALB / CloudFront 인프라
 
 ```bash
 cd infra/envs/customer
 terraform init
-terraform apply -var=mcp_images_pushed=false -var=streamlit_image_pushed=false
+terraform apply -var=streamlit_image_pushed=false
 ```
 
-`Plan: ~30 to add` 정도 나오면 yes 입력.
+`Plan: ~20 to add` 정도 나오면 yes 입력. (MCP Lambda 가 없어 예전보다 리소스가 적다.)
 
-**완료까지 ~5분** (CloudFront 가 가장 느림). 끝나면 ECR repo 14 개, ALB, CloudFront distribution 이 만들어진 상태. 다만 Lambda 함수 / Streamlit task 는 아직 없음 (이미지 미push).
+**완료까지 ~5분** (CloudFront 가 가장 느림). 끝나면 ECR repo(agent/streamlit), AgentCore Runtime 실행 역할, ECS cluster, ALB, CloudFront 가 만들어진 상태. Streamlit task 는 아직 없음 (이미지 미push).
 
 ```bash
 terraform output streamlit_url
@@ -293,91 +293,64 @@ terraform output streamlit_url
 ```bash
 cd ../../..    # repo root
 
-bash scripts/build_mcp_images.sh        # 10 MCP Lambda 이미지
-bash scripts/build_agent_image.sh       # AgentCore Runtime 이미지
+bash scripts/build_agent_image.sh       # AgentCore Runtime 이미지 (10 MCP 서버 내장)
 bash scripts/build_streamlit_image.sh   # Streamlit UI 이미지
 ```
 
-**전체 ~10분** (네트워크/도커 캐시에 따라 다름).
+**전체 ~10분** (네트워크/도커 캐시에 따라 다름). agent 이미지는 6개 외부 MCP 서버(pip) +
+Node MySQL MCP(npm) 를 함께 설치하므로 첫 빌드가 다소 길다.
 
 각 스크립트는 ARM64 멀티-아키 빌드를 하므로 본인 PC 가 다른 아키여도 buildx 가 자동 처리.
 
 ---
 
-## 11. ⚠️ Lambda SG → 분석 대상 SG 인바운드 추가 (Option B 사용 시)
+## 11. ⚠️ AgentCore Runtime 네트워크 → 분석 대상 SG 인바운드 추가
 
-Step 6 에서 Option B 골랐으면 여기서 처리. (Option A — wide-open 이면 skip)
+MCP 서버가 에이전트 컨테이너 안에서 직접 PG/MySQL/Prometheus 에 접속하므로, 분석 대상
+SG inbound 에 **AgentCore Runtime 이 나가는 네트워크(VPC/SG)** 를 허용해야 한다 (예전엔
+MCP Lambda SG 였다).
 
-`lambda_mcp_image` module 이 Lambda 마다 자기 SG 를 만들 가능성이 있어 — 한 번에 모두 확인:
+- 분석 대상 RDS PG 의 SG → inbound 5432 from `<runtime-sg>` 추가
+- 분석 대상 RDS MySQL → inbound 3306 from `<runtime-sg>`
+- Prometheus EC2 → inbound 9090 from `<runtime-sg>`
+- MSK cluster → inbound 9098 from `<runtime-sg>` (IAM SASL)
 
-```bash
-# 모든 MCP Lambda 의 SG ID 수집
-for fn in $(aws lambda list-functions --region ap-northeast-2 --no-cli-pager \
-              --query 'Functions[?starts_with(FunctionName,`dbaops-customer-`)].FunctionName' --output text); do
-  sg=$(aws lambda get-function-configuration --function-name "$fn" --region ap-northeast-2 --no-cli-pager \
-         --query 'VpcConfig.SecurityGroupIds[0]' --output text)
-  echo "$fn  →  $sg"
-done | sort -u
-```
-
-출력의 unique SG ID 리스트를 모음. 보통 1개 (모든 Lambda 가 default Lambda SG 공유) 지만 module 설정에 따라 다를 수 있음.
-
-이제 분석 대상 SG inbound 에 위 SG 모두 허용:
-- 분석 대상 RDS PG 의 SG → inbound 5432 from `<lambda-sg>` 추가
-- 분석 대상 RDS MySQL → inbound 3306 from `<lambda-sg>`
-- Prometheus EC2 → inbound 9090 from `<lambda-sg>`
-- MSK cluster → inbound 9098 from `<lambda-sg>` (IAM SASL)
-
-콘솔에서 "Edit inbound rules" 또는 CLI:
 ```bash
 aws ec2 authorize-security-group-ingress \
   --group-id <target-sg> \
-  --protocol tcp --port 5432 --source-group <lambda-sg> \
+  --protocol tcp --port 5432 --source-group <runtime-sg> \
   --region ap-northeast-2
 ```
 
----
-
-## 12. 2차 apply — MCP Lambda 함수 생성
-
-```bash
-cd infra/envs/customer
-terraform apply -var=mcp_images_pushed=true -var=streamlit_image_pushed=false
-```
-
-`Plan: 10 to add` 정도. 10개 Lambda 가 만들어지고 ECR 이미지를 pull 해 ready 상태가 됨 (~3분).
+> Runtime 의 networkMode 가 `PUBLIC` 이라 고객 VPC 안 자원에 직접 접속이 어려운 환경이라면,
+> 분석 대상 엔드포인트가 접근 가능한 경로(공인 엔드포인트 또는 VPC 연결)가 필요하다 — 환경에
+> 맞게 클라우드 팀과 조율.
 
 ---
 
-## 13. AgentCore Gateway / Runtime 등록
+## 12. AgentCore Runtime 등록 (MCP 접속 env 주입)
 
-terraform 으로는 못 만드는 영역 (AWS Bedrock AgentCore preview API). Python 스크립트로.
+terraform 으로는 못 만드는 영역 (AWS Bedrock AgentCore API). Python 스크립트로.
 
-**먼저 INFRA_* 환경변수를 export** — register 스크립트가 AgentCore Runtime 의 environmentVariables 로 set 하는 값. agent prompt 의 `<infra_identifiers>` 섹션을 채움. step 7 의 `customer_*_id` 와 같은 값:
+PG/MySQL/Prometheus/MSK 접속값과 `INFRA_*` 식별자는 **terraform output `mcp_runtime_env`**
+(= tfvars 의 `customer_*` 값)에서 자동으로 읽어 Runtime 환경변수로 주입된다. 필요하면
+환경변수로 직접 오버라이드할 수 있다:
 
 ```bash
 cd ../../..    # repo root
-pip install boto3   # 처음 1회만
+pip install boto3 'mcp>=1.0'   # 처음 1회만
 
 export ENV=customer
-export INFRA_PROM_INSTANCE_ID="i-xxxxxxxx"          # Prometheus EC2
-export INFRA_AURORA_CLUSTER_ID="your-aurora-cluster"
-export INFRA_AURORA_WRITER_ID="your-aurora-writer"
-export INFRA_AURORA_READER_ID=""                     # 옵션
-export INFRA_MYSQL_DB_ID=""                          # 옵션
-export INFRA_MSK_CLUSTER_NAME="your-msk-cluster"     # 옵션
-export INFRA_LOG_BUCKET="your-log-bucket"            # 옵션
+# (선택) tfvars 와 다르게 덮어쓰고 싶을 때만 export — 보통은 불필요
+# export PG_HOST=... PG_SECRET_ARN=... PROMETHEUS_URL=...
 
-python scripts/register_gateway_targets.py
+python scripts/register_runtime.py
 ```
 
-빈값으로 둬도 동작 — agent 가 LLM 한테 "" 보여주고 사용자가 도구 결과로 발견하게 됨. UX 를 위해 채우는 게 좋음.
-
 스크립트가 하는 일:
-1. Cognito user pool domain 생성 (없으면)
-2. Gateway 생성 (이미 있으면 update)
-3. 10 Lambda 를 Gateway target 으로 등록 (각 tool_io.json 의 schema 그대로)
-4. AgentCore Runtime 생성 (이미 있으면 update) — INFRA_* env 가 Runtime 환경변수로 들어감
+1. terraform output 에서 runtime_role_arn / ecr_repository_url / mcp_runtime_env 를 읽음
+2. AgentCore Runtime 생성 (이미 있으면 update) — MCP 접속 env + INFRA_* env 주입
+3. 빈 값인 접속 env(예: MySQL 없음)는 해당 MCP 서버가 컨테이너 안에서 자동 비활성화
 
 **출력 끝부분의 `agentRuntimeArn` 값을 메모**. 다음 step 에서 사용.
 
@@ -391,7 +364,7 @@ aws bedrock-agentcore-control list-agent-runtimes --region ap-northeast-2 --no-c
 
 ---
 
-## 14. 3차 apply — Streamlit ECS service 띄우기
+## 13. 2차 apply — Streamlit ECS service 띄우기
 
 ```bash
 cd infra/envs/customer
@@ -401,7 +374,6 @@ RUNTIME_ARN=$(aws bedrock-agentcore-control list-agent-runtimes \
   | python3 -c "import sys,json;d=json.load(sys.stdin);print(next(r['agentRuntimeArn'] for r in d['agentRuntimes'] if r['agentRuntimeName']=='dbaops_customer'))")
 
 terraform apply \
-  -var=mcp_images_pushed=true \
   -var=streamlit_image_pushed=true \
   -var="agentcore_runtime_arn=${RUNTIME_ARN}"
 ```
@@ -445,16 +417,15 @@ terraform output streamlit_url
 | 증상 | 확인 / 해결 |
 |---|---|
 | **CloudFront 502** | `aws ecs describe-services ...` 로 task running 인지. ALB target health 도 (콘솔 → EC2 → Target Groups) |
-| Streamlit task 가 STOPPED | `aws logs tail /ecs/dbaops-customer-streamlit --since 10m` 로 컨테이너 로그 확인. `AGENTCORE_RUNTIME_ARN` 미설정이 흔한 원인 — step 14 의 `-var=agentcore_runtime_arn=` 다시 |
-| 응답에 "타임아웃" / "도구 호출 실패" | Lambda 가 RDS 등에 못 닿는 것. step 11 의 SG inbound 추가 |
-| `register_gateway_targets.py` 가 권한 에러 | `bedrock-agentcore-control:*` IAM 액션 누락. `docs/CUSTOMER_ONBOARDING.md` 의 `BedrockAgentCore` Sid 적용 |
+| Streamlit task 가 STOPPED | `aws logs tail /ecs/dbaops-customer-streamlit --since 10m` 로 컨테이너 로그 확인. `AGENTCORE_RUNTIME_ARN` 미설정이 흔한 원인 — step 13 의 `-var=agentcore_runtime_arn=` 다시 |
+| 응답에 "타임아웃" / "도구 호출 실패" | 컨테이너 안 MCP 서버가 RDS 등에 못 닿는 것. step 11 의 SG inbound 추가 |
+| `register_runtime.py` 가 권한 에러 | `bedrock-agentcore-control:*` IAM 액션 누락. `docs/CUSTOMER_ONBOARDING.md` 의 `BedrockAgentCore` Sid 적용 |
 | Bedrock 호출이 `AccessDeniedException` | IAM policy 의 `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream` 액션 부여 확인. region 도 ap-northeast-2 인지 |
 | 이미지 빌드 실패 (linux/arm64 unsupported) | `docker buildx ls` 로 ARM64 builder 확인. Docker Desktop 4.x+ 또는 Linux 의 qemu-user-static 필요 |
-| Lambda 가 `Image Not Found` | 1차 apply 가 ECR repo 만 만들고 step 10 빌드 안 했을 때. step 10 을 확실히 |
-| `community-postgres` Lambda 가 `KeyError: 'username'` | 고객 secret 이 `{"user":"..."}` 같이 다른 키명. RDS 의 `master_user_secret` 자동 발급 secret 으로 교체하거나 `{"username":"..","password":".."}` 형식으로 재생성 |
-| `awslabs-aws-doc` 호출이 timeout | private subnet 에 NAT 없음. step 0 의 NAT 점검 — customer VPC 에 NAT 추가 또는 `create_vpc=true` 로 신규 VPC 사용 |
-| `register_gateway_targets.py` 가 `ModuleNotFoundError: boto3` | `pip install boto3` 후 재실행 |
-| `terraform apply` 가 `error: ... already exists` (Cognito domain 등) | 이전 시도가 실패해 자원이 남음. 콘솔에서 manual 삭제 후 재시도 |
+| 에이전트 도구 목록이 비어있음 (no tools) | agent 이미지에 MCP 서버 설치가 누락. `scripts/build_agent_image.sh` 재빌드 (pyproject MCP 의존성 + Dockerfile npm 설치 확인) |
+| `community-postgres` 가 `KeyError: 'username'` | 고객 secret 이 `{"user":"..."}` 같이 다른 키명. RDS 의 `master_user_secret` 자동 발급 secret 으로 교체하거나 `{"username":"..","password":".."}` 형식으로 재생성 |
+| `awslabs-aws-doc` 호출이 timeout | Runtime 이 외부 HTTP(docs.aws.amazon.com) 에 못 나감. Runtime 네트워크 확인 |
+| `register_runtime.py` 가 `ModuleNotFoundError` | `pip install boto3 'mcp>=1.0'` 후 재실행 |
 | Aurora reader/writer 식별자가 prompt 에 안 보임 | step 7 의 `customer_aurora_writer_id` 등 채웠는지. 빈값이면 LLM 이 사용자에게 물어봄 — 동작은 하지만 UX 나쁨 |
 
 ---
@@ -468,11 +439,10 @@ terraform output streamlit_url
 | ALB (Streamlit) | ~$16 |
 | CloudFront (저트래픽) | ~$1 |
 | ECS Fargate Spot 1 task (0.5 vCPU / 1 GB) | ~$3 |
-| Lambda 10개 (호출당, 데모 트래픽) | ~$1 |
-| AgentCore Runtime (preview) | ?? — 별도 책정 (호출당) |
+| AgentCore Runtime (MCP 서버 내장, 호출당) | ?? — 별도 책정 |
 | Bedrock Opus 4.7 호출 | 호출당 — 데모 1회 ~$0.05~0.20 |
-| ECR storage 14 repo | ~$1 |
-| **합계 (인프라)** | **~$22/월** + Bedrock 호출 비용 |
+| ECR storage 2 repo (agent/streamlit) | ~$0.5 |
+| **합계 (인프라)** | **~$21/월** + Bedrock 호출 비용 (MCP Lambda 제거로 절감) |
 
 데모 끝나면 step 18 destroy 로 거의 0 으로 회수.
 
@@ -502,20 +472,15 @@ RUNTIME_ARN=$(...)
 # 1) Streamlit service 먼저 destroy
 terraform destroy \
   -target=module.streamlit \
-  -var=mcp_images_pushed=true \
   -var=streamlit_image_pushed=true \
   -var="agentcore_runtime_arn=${RUNTIME_ARN}"
 
-# 2) AgentCore Runtime / Gateway — 별도 (terraform 외부)
+# 2) AgentCore Runtime — 별도 (terraform 외부). Gateway/Cognito 는 없음.
 aws bedrock-agentcore-control delete-agent-runtime \
   --agent-runtime-id <id> --region ap-northeast-2
 
-aws bedrock-agentcore-control delete-gateway \
-  --gateway-identifier <id> --region ap-northeast-2
-
 # 3) 나머지 전체 destroy
 terraform destroy \
-  -var=mcp_images_pushed=true \
   -var=streamlit_image_pushed=true \
   -var="agentcore_runtime_arn=${RUNTIME_ARN}"
 

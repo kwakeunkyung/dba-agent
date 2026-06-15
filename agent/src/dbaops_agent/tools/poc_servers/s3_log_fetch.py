@@ -1,34 +1,42 @@
-"""s3_log_fetch Lambda — gz 로그 byte-range + regex 매칭.
+"""s3-log-fetch 로컬 MCP 서버 — S3 gz 로그 listing + byte-range/regex fetch.
 
-두 가지 동작:
-1) 파일 fetch (기본):   {"bucket", "key", "byte_range"?, "regex"?, "max_lines": 5000}
-                        → {"lines": [..], "truncated": bool}
-2) 파일 listing:        {"bucket", "prefix", "max_keys"?: 100, "since_minutes"?: int}
-                        → {"objects": [{"key", "size", "last_modified"}, ...], "count", "is_truncated"}
-
-`prefix` 가 있으면 listing 모드. 둘 다 있으면 fetch 우선.
+기존 mcp_tools/s3_log_fetch/handler.py 의 로직을 그대로 이식. Lambda 의 prefix/key
+분기 dispatch 대신 두 개의 별도 MCP 도구(s3_list_logs / s3_log_fetch)로 노출한다.
 """
 
 from __future__ import annotations
 
 import gzip
 import io
-import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
 
 import boto3
+from mcp.server.fastmcp import FastMCP
 
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
+logging.basicConfig(level="INFO")
+logger = logging.getLogger("s3_log_fetch")
+
+mcp = FastMCP("s3-log-fetch")
 
 s3 = boto3.client("s3")
 
 
-def _list(bucket: str, prefix: str, max_keys: int = 100,
-          since_minutes: int | None = None) -> dict:
-    """S3 prefix 아래 객체 목록 — log specialist 가 어떤 key 가 존재하는지 먼저 탐색하기 위함."""
+@mcp.tool()
+def s3_list_logs(bucket: str, prefix: str, max_keys: int = 100,
+                 since_minutes: int | None = None) -> dict:
+    """List S3 log objects under a prefix.
+
+    log specialist 가 어떤 key 가 존재하는지 먼저 탐색할 때 사용. since_minutes 로
+    최근 N 분 안에 last_modified 된 객체만 필터. 최신 객체가 위로 오게 정렬.
+
+    Args:
+        bucket:        S3 버킷명.
+        prefix:        예: 'logs-burst/postgres/' or 'logs/mysql/2026/05/17/'.
+        max_keys:      최대 1000, 기본 100.
+        since_minutes: 최근 N 분 안에 last_modified 된 객체만.
+    """
     kwargs = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": min(max_keys, 1000)}
     cutoff: datetime | None = None
     if since_minutes:
@@ -53,37 +61,22 @@ def _list(bucket: str, prefix: str, max_keys: int = 100,
         if len(objects) >= max_keys:
             break
 
-    # 최신 객체가 위로 오게 정렬 — 분석 대상이 보통 최신
     objects.sort(key=lambda o: o.get("last_modified") or "", reverse=True)
     return {"objects": objects, "count": len(objects), "is_truncated": is_truncated}
 
 
-def handler(event: dict, _ctx) -> dict:
-    body = event.get("body") or event
-    if isinstance(body, str):
-        body = json.loads(body)
+@mcp.tool()
+def s3_log_fetch(bucket: str, key: str, byte_range: list[int] | None = None,
+                 regex: str | None = None, max_lines: int = 5000) -> dict:
+    """Fetch gzipped log lines from S3 with byte-range and regex match.
 
-    bucket = body.get("bucket")
-    if not bucket:
-        return {"error": "missing bucket"}
-
-    # listing 모드: prefix 가 있고 key 가 없을 때
-    if body.get("prefix") and not body.get("key"):
-        return _list(
-            bucket,
-            body["prefix"],
-            max_keys=int(body.get("max_keys", 100)),
-            since_minutes=body.get("since_minutes"),
-        )
-
-    key = body.get("key")
-    if not key:
-        return {"error": "missing key (or use prefix for listing)"}
-
-    byte_range = body.get("byte_range")
-    regex = body.get("regex")
-    max_lines = int(body.get("max_lines", 5000))
-
+    Args:
+        bucket:     S3 버킷명.
+        key:        S3 object key (e.g. logs-burst/postgres/2026/05/17/11/...log.gz).
+        byte_range: [start, end] 바이트 범위 (옵션).
+        regex:      Optional regex; only matching lines are returned.
+        max_lines:  반환할 최대 라인 수.
+    """
     kwargs: dict = {"Bucket": bucket, "Key": key}
     if byte_range:
         kwargs["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
@@ -97,10 +90,15 @@ def handler(event: dict, _ctx) -> dict:
     out: list[str] = []
     truncated = False
     for line in io.BytesIO(raw):
-        if pattern and not pattern.search(line.decode("utf-8", errors="replace")):
+        decoded = line.decode("utf-8", errors="replace")
+        if pattern and not pattern.search(decoded):
             continue
-        out.append(line.decode("utf-8", errors="replace").rstrip())
+        out.append(decoded.rstrip())
         if len(out) >= max_lines:
             truncated = True
             break
     return {"lines": out, "truncated": truncated}
+
+
+if __name__ == "__main__":
+    mcp.run()

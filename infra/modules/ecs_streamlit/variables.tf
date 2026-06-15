@@ -21,7 +21,7 @@ variable "private_subnet_ids" {
 }
 
 variable "agentcore_runtime_arn" {
-  description = "비어있으면 task 가 경고만 띄움. register_gateway_targets.py 가 만든 후 -var 로 주입"
+  description = "비어있으면 task 가 경고만 띄움. register_runtime.py 가 만든 후 -var 로 주입"
   type        = string
   default     = ""
 }

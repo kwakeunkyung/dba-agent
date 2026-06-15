@@ -1,30 +1,33 @@
-"""MCP client → AgentCore Gateway.
+"""MCP client → 로컬 stdio MCP 서버 멀티플렉서.
 
-retry + tool_budget + dedup cache + Cognito JWT 인증.
-ToolNode 미사용.
+기존 AgentCore Gateway(HTTP JSON-RPC + Cognito) 트랜스포트를 대체한다. 에이전트가
+실행되는 컨테이너 안에서 mcp_servers.SERVERS 의 stdio MCP 서버들을 직접 spawn 하고,
+도구 호출을 해당 세션으로 라우팅한다.
 
-env:
-  GATEWAY_ENDPOINT (필수)
-  COGNITO_TOKEN_URL  — https://<domain>.auth.<region>.amazoncognito.com/oauth2/token
-  COGNITO_CLIENT_ID
-  COGNITO_CLIENT_SECRET
-  COGNITO_SCOPE      (default "dbaops-gateway/invoke")
-  GATEWAY_BEARER_TOKEN — 정적 토큰을 직접 주입 (위 셋 대신 사용)
+공개 API(`list_tools()` / `call()`)와 도구 이름 규약(`<server>___<tool>`)은 기존과
+동일하게 유지하므로 mcp_auto / mcp_tools 는 수정 없이 동작한다.
+
+구현 메모 — anyio cancel-scope 제약:
+  stdio_client / ClientSession 의 async-context enter·exit 는 같은 task 에서 일어나야
+  한다. 그래서 서버마다 전용 워커 코루틴(`_server_worker`)이 컨텍스트 수명을 통째로
+  소유하고 stop 이벤트까지 대기한다. 호출(call_tool/list_tools)은 저장된 session 객체의
+  메서드를 다른 task 에서 호출하는 것이라 안전하다.
 """
 
 from __future__ import annotations
 
-import base64
+import asyncio
 import hashlib
 import json
 import logging
-import os
 import threading
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+from contextlib import suppress
 from typing import Any
+
+from mcp import ClientSession
+from mcp.client.stdio import stdio_client
+
+from .mcp_servers import enabled_servers
 
 logger = logging.getLogger(__name__)
 
@@ -34,77 +37,121 @@ def _cache_key(tool: str, params: dict[str, Any]) -> str:
     return f"{tool}:{hashlib.sha1(payload.encode()).hexdigest()}"
 
 
-class _CognitoTokenProvider:
-    """client_credentials 흐름 토큰 발급 + 만료 캐시."""
+# ───────────────────────── 백그라운드 이벤트 루프 ─────────────────────────
+
+
+class _LoopThread:
+    """모든 MCP 세션이 살아가는 단일 백그라운드 asyncio 루프."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._token: str | None = None
-        self._exp: float = 0.0
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run, name="mcp-loop", daemon=True)
+        self._thread.start()
 
-    def _enabled(self) -> bool:
-        return all(
-            os.environ.get(k)
-            for k in ("COGNITO_TOKEN_URL", "COGNITO_CLIENT_ID", "COGNITO_CLIENT_SECRET")
-        )
+    def _run(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
 
-    def get(self) -> str | None:
-        static = os.environ.get("GATEWAY_BEARER_TOKEN")
-        if static:
-            return static
-        if not self._enabled():
-            return None
-        with self._lock:
-            now = time.time()
-            if self._token and now < self._exp - 30:
-                return self._token
-            self._refresh()
-            return self._token
-
-    def _refresh(self) -> None:
-        url = os.environ["COGNITO_TOKEN_URL"].rstrip("/")
-        client_id = os.environ["COGNITO_CLIENT_ID"]
-        client_secret = os.environ["COGNITO_CLIENT_SECRET"]
-        scope = os.environ.get("COGNITO_SCOPE", "dbaops-gateway/invoke")
-
-        body = urllib.parse.urlencode(
-            {"grant_type": "client_credentials", "scope": scope}
-        ).encode()
-        basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Authorization": f"Basic {basic}",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read())
-        self._token = data["access_token"]
-        self._exp = time.time() + int(data.get("expires_in", 3600))
-        logger.info("refreshed cognito token (exp in %ds)", int(self._exp - time.time()))
+    def run(self, coro, timeout: float | None):
+        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        return fut.result(timeout)
 
 
-_TOKENS = _CognitoTokenProvider()
+_LOOP = _LoopThread()
+
+
+# ───────────────────────── 서버 워커 ─────────────────────────
+
+
+async def _server_worker(spec, holder: dict, ready: asyncio.Event, stop: asyncio.Event) -> None:
+    """한 MCP 서버의 stdio 컨텍스트 수명을 통째로 소유하는 task.
+
+    enter/exit 가 같은 task 안에서 일어나도록 보장한다. session 을 holder 에 넣고
+    stop 이벤트까지 대기 → 호출 측은 holder['session'] 으로 메서드를 호출한다.
+    """
+    try:
+        params = spec.build()
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                holder["session"] = session
+                holder["tools"] = listed.tools
+                holder["ok"] = True
+                ready.set()
+                await stop.wait()
+    except Exception as e:  # noqa: BLE001
+        holder["error"] = e
+        logger.warning("MCP server %s failed to start: %s", spec.name, e)
+        ready.set()
 
 
 class MCPClient:
-    """AgentCore Gateway MCP JSON-RPC 호출 클라이언트.
+    """로컬 stdio MCP 서버 멀티플렉서. (기존 Gateway 클라이언트와 동일 인터페이스)"""
 
-    Phase 1: GATEWAY_ENDPOINT 가 비어있으면 stub 반환.
-    """
-
-    def __init__(
-        self,
-        endpoint: str | None = None,
-        timeout: float = 20.0,
-        max_retries: int = 2,
-    ) -> None:
-        self.endpoint = (endpoint or os.environ.get("GATEWAY_ENDPOINT", "")).rstrip("/")
+    def __init__(self, endpoint: str | None = None, timeout: float = 120.0, max_retries: int = 2) -> None:
+        # endpoint 인자는 하위호환용으로만 받고 무시한다.
         self.timeout = timeout
         self.max_retries = max_retries
+        self._lock = threading.Lock()
+        self._ready = False
+        self._holders: dict[str, dict] = {}   # server_name -> {session, tools, ok, error}
+        self._stop: asyncio.Event | None = None
+
+    # ── 초기화 ──
+
+    def _ensure(self) -> None:
+        with self._lock:
+            if self._ready:
+                return
+            _LOOP.run(self._setup(), timeout=self.timeout)
+            self._ready = True
+
+    async def _setup(self) -> None:
+        self._stop = asyncio.Event()
+        specs = enabled_servers()
+        readies: list[tuple[Any, dict, asyncio.Event]] = []
+        for spec in specs:
+            holder: dict = {}
+            ready = asyncio.Event()
+            self._holders[spec.name] = holder
+            asyncio.create_task(_server_worker(spec, holder, ready, self._stop))
+            readies.append((spec, holder, ready))
+        # 모든 서버가 ready(성공/실패) 될 때까지 대기
+        for _spec, _holder, ready in readies:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(ready.wait(), timeout=self.timeout)
+        ok = [n for n, h in self._holders.items() if h.get("ok")]
+        logger.info("MCP local: %d/%d servers up: %s", len(ok), len(specs), ok)
+
+    def _session(self, server: str):
+        holder = self._holders.get(server)
+        if not holder or not holder.get("ok"):
+            raise RuntimeError(f"MCP server '{server}' not available")
+        return holder["session"]
+
+    # ── tools/list ──
+
+    def list_tools(self, *, max_pages: int = 20) -> list[dict[str, Any]]:
+        """기동된 모든 서버의 도구를 `<server>___<tool>` prefix 로 합쳐 반환."""
+        self._ensure()
+        out: list[dict[str, Any]] = []
+        for server, holder in self._holders.items():
+            if not holder.get("ok"):
+                continue
+            for t in holder.get("tools", []):
+                out.append({
+                    "name":        f"{server}___{t.name}",
+                    "description": t.description or "",
+                    "inputSchema": t.inputSchema or {"type": "object"},
+                })
+        if not out:
+            logger.warning("no MCP tools available — agent will run with no tools")
+        else:
+            logger.info("MCP local: collected %d tools", len(out))
+        return out
+
+    # ── tools/call ──
 
     def call(
         self,
@@ -114,12 +161,14 @@ class MCPClient:
         cache: dict[str, Any] | None = None,
         budget: list[int] | None = None,
     ) -> Any:
+        self._ensure()
         if cache is not None:
             key = _cache_key(tool, params)
             if key in cache:
                 logger.debug("cache hit %s", key)
                 return cache[key]
         if budget is not None:
+            import os
             if budget[0] <= 0 and os.environ.get("DBAOPS_IGNORE_BUDGET", "").lower() not in ("1", "true", "yes"):
                 raise RuntimeError(f"tool_budget exhausted on {tool}")
             budget[0] -= 1
@@ -130,113 +179,56 @@ class MCPClient:
             cache[_cache_key(tool, params)] = result
         return result
 
-    def list_tools(self, *, max_pages: int = 20) -> list[dict[str, Any]]:
-        """MCP `tools/list` 호출 — Gateway 가 노출하는 모든 도구를 페이지네이션으로 모두 수집.
-
-        AgentCore Gateway 는 한 페이지당 ~30 도구를 보내고 nextCursor 로 이어진다.
-        max_pages 까지 follow.
-        """
-        if not self.endpoint:
-            logger.warning("GATEWAY_ENDPOINT empty — returning empty tool list")
-            return []
-
-        all_tools: list[dict[str, Any]] = []
-        cursor: str | None = None
-        for page in range(max_pages):
-            params: dict[str, Any] = {}
-            if cursor:
-                params["cursor"] = cursor
-            body = json.dumps({
-                "jsonrpc": "2.0",
-                "id":      f"tools-list-{page}",
-                "method":  "tools/list",
-                "params":  params,
-            }).encode()
-            headers = {"Content-Type": "application/json"}
-            token = _TOKENS.get()
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
-
-            last_err: Exception | None = None
-            for attempt in range(self.max_retries + 1):
-                try:
-                    req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
-                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                        raw = resp.read()
-                    data = json.loads(raw)
-                    if isinstance(data, dict) and "error" in data:
-                        raise RuntimeError(f"MCP tools/list error: {data['error']}")
-                    result = data.get("result", data) if isinstance(data, dict) else data
-                    tools = (result or {}).get("tools") if isinstance(result, dict) else None
-                    if isinstance(tools, list):
-                        all_tools.extend(tools)
-                    cursor = (result or {}).get("nextCursor") if isinstance(result, dict) else None
-                    last_err = None
-                    break
-                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, RuntimeError, json.JSONDecodeError) as e:
-                    last_err = e
-                    wait = 0.5 * (2**attempt)
-                    logger.warning("tools/list page=%d attempt %d failed: %s (retry in %.1fs)", page, attempt + 1, e, wait)
-                    time.sleep(wait)
-            if last_err:
-                raise RuntimeError(f"tools/list failed at page {page}: {last_err}")
-            if not cursor:
-                break
-
-        logger.info("tools/list collected %d tools across %d pages", len(all_tools), page + 1)
-        return all_tools
+    def _split(self, tool: str) -> tuple[str, str]:
+        if "___" in tool:
+            server, name = tool.split("___", 1)
+            return server, name
+        # prefix 없으면 단일 도구 이름이 유일한 서버에 매칭되는 경우는 없으므로 그대로.
+        return tool, tool
 
     def _invoke(self, tool: str, params: dict[str, Any]) -> Any:
-        if not self.endpoint:
-            logger.warning("GATEWAY_ENDPOINT empty — returning stub for %s", tool)
-            return {"tool": tool, "params": params, "stub": True}
-
-        body = json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": _cache_key(tool, params),
-                "method": "tools/call",
-                "params": {"name": tool, "arguments": params},
-            }
-        ).encode()
-        headers = {"Content-Type": "application/json"}
-        token = _TOKENS.get()
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-
+        server, name = self._split(tool)
         last_err: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    raw = resp.read()
-                logger.info("MCP %s raw=%s", tool, raw[:600])
-                data = json.loads(raw)
-                if isinstance(data, dict) and "error" in data:
-                    raise RuntimeError(f"MCP error: {data['error']}")
-                # MCP tools/call 결과는 result.content[0].text 안에 JSON 문자열로 들어오는 경우가 많다.
-                result = data.get("result", data)
-                content = result.get("content") if isinstance(result, dict) else None
-                if isinstance(content, list) and content and isinstance(content[0], dict):
-                    text = content[0].get("text")
-                    if isinstance(text, str):
-                        try:
-                            return json.loads(text)
-                        except json.JSONDecodeError:
-                            return {"raw": text}
-                return result
-            except urllib.error.HTTPError as e:
+                session = self._session(server)
+                res = _LOOP.run(session.call_tool(name, params or {}), timeout=self.timeout)
+                return _unwrap_result(res)
+            except Exception as e:  # noqa: BLE001
                 last_err = e
-                try:
-                    err_body = e.read().decode("utf-8", errors="replace")[:600]
-                except Exception:
-                    err_body = "<unreadable>"
-                wait = 0.5 * (2**attempt)
-                logger.warning("MCP call %s HTTP %s attempt %d body=%s (retry in %.1fs)", tool, e.code, attempt + 1, err_body, wait)
-                time.sleep(wait)
-            except (urllib.error.URLError, TimeoutError, RuntimeError, json.JSONDecodeError) as e:
-                last_err = e
-                wait = 0.5 * (2**attempt)
+                wait = 0.5 * (2 ** attempt)
                 logger.warning("MCP call %s attempt %d failed: %s (retry in %.1fs)", tool, attempt + 1, e, wait)
-                time.sleep(wait)
+                if attempt < self.max_retries:
+                    import time
+                    time.sleep(wait)
         raise RuntimeError(f"MCP call {tool} failed after {self.max_retries + 1} attempts: {last_err}")
+
+
+def _unwrap_result(res: Any) -> Any:
+    """CallToolResult → 기존 Gateway 와 동일하게 content[0].text 의 JSON 을 파싱해 반환."""
+    if getattr(res, "isError", False):
+        # content 에 에러 메시지가 들어옴
+        msg = _first_text(res) or "tool error"
+        raise RuntimeError(f"MCP tool error: {msg}")
+    text = _first_text(res)
+    if text is not None:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return {"raw": text}
+    sc = getattr(res, "structuredContent", None)
+    if isinstance(sc, dict):
+        # FastMCP 가 비-dict 반환을 {"result": ...} 로 감싸는 경우 풀어준다.
+        if set(sc.keys()) == {"result"}:
+            return sc["result"]
+        return sc
+    return {}
+
+
+def _first_text(res: Any) -> str | None:
+    content = getattr(res, "content", None) or []
+    for block in content:
+        text = getattr(block, "text", None)
+        if isinstance(text, str):
+            return text
+    return None

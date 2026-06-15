@@ -14,10 +14,12 @@
 |---|---|
 | Agent (LangGraph pipeline + 단일 에이전트) | `agent/` |
 | Streamlit UI (4 탭) | `ui/streamlit/` |
-| 10 MCP server Lambda (4 우리 PoC + 3 awslabs + 3 community) | `mcp_tools/` |
-| Terraform — VPC(옵션), IAM, AgentCore, ECS Streamlit | `infra/modules/`, `infra/envs/customer/` |
+| 10 MCP stdio 서버 — 에이전트 컨테이너에 함께 설치 (PoC 4 = `agent/.../tools/poc_servers/`, 외부 6 = pip/npm) | `agent/` |
+| Terraform — VPC(옵션), AgentCore, ECS Streamlit | `infra/modules/`, `infra/envs/customer/` |
 | 빌드 / 등록 스크립트 | `scripts/` |
 | 서비스 가이드 | `docs/SERVICE_GUIDE.md` |
+
+> **MCP 도구는 별도 Lambda 가 아니라 에이전트(AgentCore Runtime) 컨테이너 안에서 stdio 로 직접 구동된다.** Gateway / Cognito / MCP Lambda 가 없다 — 에이전트가 부팅 시 6개 외부 MCP 서버(postgres-mcp / mysql / prometheus / awslabs 3종) + 4개 PoC FastMCP 서버를 자식 프로세스로 띄워 직접 호출한다.
 
 **처음 배포한다면 → [docs/QUICKSTART.md](docs/QUICKSTART.md) 19단계 step-by-step 가이드** 를 따라가세요.
 
@@ -34,7 +36,7 @@
   - Prometheus URL (in-VPC, 옵션)
   - MSK cluster name + topic + consumer group (옵션)
   - S3 log bucket (옵션)
-- **Lambda 가 위 자원에 도달 가능한 VPC/SG** (고객 책임)
+- **AgentCore Runtime(에이전트 컨테이너)이 위 자원에 도달 가능한 네트워크** — 컨테이너 안 MCP 서버가 PG/MySQL/Prometheus 에 직접 접속한다 (고객 책임)
 - 로컬:
   - AWS CLI v2
   - Terraform 1.7+
@@ -59,40 +61,38 @@ cp backend.tf.example backend.tf
 $EDITOR backend.tf         # 본인 계정의 state bucket / lock table
 ```
 
-### 2. 1차 apply (ECR repo + VPC/IAM/AgentCore role + ALB/CloudFront)
+### 2. 1차 apply (ECR repo + VPC/AgentCore Runtime role + ECS/ALB/CloudFront)
 
 ```bash
 terraform init
-terraform apply -var=mcp_images_pushed=false -var=streamlit_image_pushed=false
+terraform apply -var=streamlit_image_pushed=false
 ```
+
+> MCP Lambda 가 없으므로 `mcp_images_pushed` 토글도 없다. MCP 서버는 에이전트 이미지에 내장된다.
 
 ### 3. 컨테이너 이미지 빌드 + ECR push
 
 ```bash
 cd ../../..
-bash scripts/build_mcp_images.sh        # 10 MCP Lambda
-bash scripts/build_agent_image.sh       # AgentCore Runtime
+bash scripts/build_agent_image.sh       # AgentCore Runtime (10 MCP 서버 내장)
 bash scripts/build_streamlit_image.sh   # UI
 ```
 
-### 4. 2차 apply (MCP Lambda 생성) + AgentCore 등록
+### 4. AgentCore Runtime 등록 (MCP 접속 env 주입)
 
 ```bash
-cd infra/envs/customer
-terraform apply -var=mcp_images_pushed=true -var=streamlit_image_pushed=false
-
-cd ../../..
-ENV=customer python scripts/register_gateway_targets.py   # Gateway target 10개 + Runtime 등록
+ENV=customer python scripts/register_runtime.py
 ```
 
-스크립트 출력 끝부분의 `agentRuntimeArn` 값을 메모해 둠.
+terraform output `mcp_runtime_env` 의 PG/MySQL/Prometheus/MSK 접속값을 Runtime 환경변수로
+주입한다. 빈 값인 자원은 해당 MCP 서버가 컨테이너 안에서 비활성화된다. 스크립트 출력 끝의
+`agentRuntimeArn` 값을 메모해 둔다.
 
-### 5. 3차 apply (Streamlit ECS service 생성)
+### 5. 2차 apply (Streamlit ECS service 생성)
 
 ```bash
 cd infra/envs/customer
 terraform apply \
-  -var=mcp_images_pushed=true \
   -var=streamlit_image_pushed=true \
   -var=agentcore_runtime_arn=arn:aws:bedrock-agentcore:ap-northeast-2:<account>:runtime/dbaops_customer-XXXXX
 
@@ -119,9 +119,8 @@ terraform output streamlit_url
 
 | 변경 | 다시 해야 할 것 |
 |---|---|
-| `agent/`, `prompts/` | `bash scripts/build_agent_image.sh` + `aws bedrock-agentcore-control update-agent-runtime` |
-| `mcp_tools/<dir>/handler.py` | 해당 Dockerfile 빌드 + `aws lambda update-function-code` |
-| `mcp_tools/<dir>/tool_io.json` | `ENV=customer python scripts/register_gateway_targets.py` |
+| `agent/`, `prompts/`, MCP 서버 추가/수정 (`tools/poc_servers/`, `tools/mcp_servers.py`, pyproject MCP 의존성) | `bash scripts/build_agent_image.sh` + `ENV=customer python scripts/register_runtime.py` |
+| MCP 접속 env (PG/MySQL/Prometheus/MSK tfvars) | `terraform apply` 후 `ENV=customer python scripts/register_runtime.py` |
 | Terraform | `terraform apply` |
 | `ui/streamlit/` | `bash scripts/build_streamlit_image.sh` + ECS service force-new-deployment |
 
